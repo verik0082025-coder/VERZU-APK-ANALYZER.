@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""VERZU APK ANALYZER — offline-first static scanner for Termux."""
+import argparse, hashlib, json, re, shutil, subprocess, sys, tempfile, zipfile
+from pathlib import Path
+from datetime import datetime, timezone
+
+MAX_TEXT = 16 * 1024 * 1024
+TEXT_EXT = {".smali", ".xml", ".json", ".txt", ".kt", ".java", ".cpp", ".h", ".hpp", ".c", ".gradle", ".properties"}
+PATTERNS = {
+ "JNI / native bridge": r"JNI_OnLoad|RegisterNatives|Java_[A-Za-z0-9_]+|native\s+\w+|System\.loadLibrary",
+ "Network / URLs": r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+|baseUrl|BASE_URL|CDN|endpoint",
+ "HTTP clients": r"OkHttpClient|Retrofit|HttpURLConnection|curl_easy_perform|CURLOPT_URL|Cronet|ktor\.client",
+ "Authentication": r"Authenticator|Authorization|Bearer |Basic |username|password|api[_-]?key|token",
+ "Updater / patching": r"PatchIndex|UpdateManager|PatchHeader|DownloadedFile|compatibleClientVersion|download.*patch",
+ "Integrity / hashes": r"SHA-?256|SHA-?1|MD5|xxh32|xxh64|crc32|checksum|signature|MessageDigest",
+}
+
+def run(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
+        return p.returncode, p.stdout
+    except Exception as exc:
+        return -1, str(exc)
+
+def available_tools():
+    names = ["readelf", "aarch64-linux-android-readelf", "objdump", "aarch64-linux-android-objdump", "strings", "nm", "c++filt", "apktool", "jadx", "aapt"]
+    return {name: shutil.which(name) for name in names}
+
+def sha256(path):
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+def inspect_text(name, data, findings):
+    text = data.decode("utf-8", "replace")
+    for category, pattern in PATTERNS.items():
+        count = 0
+        for line_no, line in enumerate(text.splitlines(), 1):
+            if re.search(pattern, line, re.I):
+                sample = line.strip()[:240]
+                sample = re.sub(r'(?i)(password|passwd|secret|token|api[_-]?key)(["\s:=]+)[^",\s}]+', r'\1\2[REDACTED]', sample)
+                findings.append({"category": category, "file": str(name), "line": line_no, "evidence": sample})
+                count += 1
+                if count >= 80:
+                    break
+
+def inspect_elf(path, display_name, tools, native):
+    item = {"file": str(display_name), "size": path.stat().st_size}
+    readelf = tools.get("aarch64-linux-android-readelf") or tools.get("readelf")
+    strings = tools.get("strings")
+    if readelf:
+        rc, output = run([readelf, "-h", "-Ws", str(path)])
+        if rc == 0:
+            keep = [line.strip() for line in output.splitlines() if re.search(r"Class:|Data:|Machine:|Type:|GLOBAL|WEAK| UND | FUNC ", line)]
+            item["elf_symbols"] = keep[:180]
+    if strings:
+        rc, output = run([strings, "-a", "-n", "5", str(path)], timeout=120)
+        if rc == 0:
+            hits = []
+            for line in output.splitlines():
+                if re.search(r"https?://|JNI_OnLoad|RegisterNatives|curl_|okhttp|PatchIndex|UpdateManager|auth|token|password", line, re.I):
+                    line = re.sub(r'(?i)(password|passwd|secret|token|api[_-]?key)([=: ]+)[^\s]+', r'\1\2[REDACTED]', line.strip())
+                    hits.append(line[:220])
+                    if len(hits) >= 120:
+                        break
+            item["interesting_strings"] = hits
+    native.append(item)
+
+def scan_directory(root, tools):
+    inventory, findings, native = [], [], []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        rel = path.relative_to(root)
+        item = {"path": str(rel), "size": size}
+        if path.suffix.lower() == ".so":
+            item["sha256"] = sha256(path)
+            inspect_elf(path, rel, tools, native)
+        elif size <= MAX_TEXT and (path.suffix.lower() in TEXT_EXT or path.name.lower() == "androidmanifest.xml"):
+            try:
+                inspect_text(rel, path.read_bytes(), findings)
+            except OSError:
+                pass
+        inventory.append(item)
+    return inventory, findings, native
+
+def scan_apk(apk, tools):
+    inventory, findings, native = [], [], []
+    with zipfile.ZipFile(apk) as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename
+            inventory.append({"path": name, "size": info.file_size})
+            suffix = Path(name).suffix.lower()
+            if suffix == ".so":
+                with tempfile.NamedTemporaryFile(suffix=".so") as tmp:
+                    tmp.write(archive.read(info))
+                    tmp.flush()
+                    inspect_elf(Path(tmp.name), name, tools, native)
+            elif info.file_size <= MAX_TEXT and (suffix in TEXT_EXT or name.endswith("AndroidManifest.xml")):
+                try:
+                    inspect_text(name, archive.read(info), findings)
+                except Exception:
+                    pass
+    return inventory, findings, native
+
+def main():
+    parser = argparse.ArgumentParser(description="VERZU APK ANALYZER")
+    sub = parser.add_subparsers(dest="command", required=True)
+    scan = sub.add_parser("scan", help="Scan an APK or decoded directory")
+    scan.add_argument("target")
+    scan.add_argument("--out", default="VERZU_REPORT")
+    args = parser.parse_args()
+    target = Path(args.target).expanduser().resolve()
+    if not target.exists():
+        print("[ERROR] Path not found:", target, file=sys.stderr)
+        return 2
+    tools = available_tools()
+    if target.is_dir():
+        inventory, findings, native = scan_directory(target, tools)
+        target_type = "decoded-directory"
+    elif zipfile.is_zipfile(target):
+        inventory, findings, native = scan_apk(target, tools)
+        target_type = "apk"
+    else:
+        print("[ERROR] Target must be an APK or decoded directory.", file=sys.stderr)
+        return 2
+    counts = {}
+    for hit in findings:
+        counts[hit["category"]] = counts.get(hit["category"], 0) + 1
+    report = {
+        "tool": "VERZU APK ANALYZER", "version": "0.1.0",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "target": str(target), "target_type": target_type,
+        "summary": {"files": len(inventory), "native_libraries": len(native), "evidence_hits": len(findings), "by_category": counts},
+        "available_tools": tools, "inventory": inventory, "findings": findings, "native_analysis": native,
+        "limitations": ["Static matches do not prove runtime execution.", "Missing exported symbols do not prove JNI or a function is absent.", "For full Smali analysis, scan a decoded APK directory."]
+    }
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    lines = ["# VERZU APK ANALYZER — report", "", f"- Target: {target}", f"- Type: {target_type}", f"- Files: {len(inventory)}", f"- Native libraries: {len(native)}", f"- Evidence hits: {len(findings)}", "", "## Available tools"]
+    for name, location in tools.items():
+        lines.append(f"- {name}: {location or 'not found'}")
+    lines += ["", "## Findings"]
+    for category in PATTERNS:
+        subset = [hit for hit in findings if hit["category"] == category]
+        lines += ["", f"### {category} ({len(subset)})"]
+        for hit in subset[:100]:
+            lines.append(f"- {hit['file']}:{hit['line']} — {hit['evidence']}")
+    lines += ["", "## Native libraries"]
+    for lib in native:
+        lines += ["", f"### {lib['file']} ({lib['size']} bytes)"]
+        lines.extend(lib.get("elf_symbols", []))
+        if lib.get("interesting_strings"):
+            lines.append("Interesting strings:")
+            lines.extend(lib["interesting_strings"][:60])
+    lines += ["", "## Interpretation", "Static findings are evidence to inspect, not proof of runtime behavior."]
+    (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("[OK] Scan complete")
+    print(f"Files: {len(inventory)} | native libraries: {len(native)} | evidence hits: {len(findings)}")
+    print("Reports:", (out / "report.md").resolve(), "and report.json")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
