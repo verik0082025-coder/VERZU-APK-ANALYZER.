@@ -202,14 +202,34 @@ def main():
         subset = [hit for hit in findings if hit["category"] == category]
         lines += ["", f"### {category} ({len(subset)})"]
         for hit in subset[:100]:
-            lines.append(f"- {hit['file']}:{hit['line']} — {hit['evidence']}")
+            location = f"{hit['file']}:{hit['line']}"
+            if hit.get("class"):
+                location += f" | {hit['class']}"
+            if hit.get("method"):
+                location += f" | {hit['method']}"
+            lines.append(f"- {location} — {hit['evidence']}")
     lines += ["", "## Native libraries"]
     for lib in native:
         lines += ["", f"### {lib['file']} ({lib['size']} bytes)"]
-        lines.extend(lib.get("elf_symbols", []))
+        for label, key in [
+            ("ELF header", "elf_header"),
+            ("Undefined/imported symbols", "undefined_symbols"),
+            ("Defined/exported symbols", "defined_symbols"),
+            ("Dynamic demangled symbols", "demangled_dynamic_symbols"),
+            ("Relocations", "relocations"),
+        ]:
+            values = lib.get(key, [])
+            if values:
+                lines += ["", f"**{label}:**"]
+                lines.extend(f"- {value}" for value in values[:80])
+        if lib.get("disassembly_function_count") is not None:
+            lines.append(f"Disassembly function count: {lib['disassembly_function_count']}")
+        for func in lib.get("disassembly_functions", []):
+            lines.append(f"- **{func['name']}**")
+            lines.extend(f"  - {call}" for call in func.get("calls", []))
         if lib.get("interesting_strings"):
             lines.append("Interesting strings:")
-            lines.extend(lib["interesting_strings"][:60])
+            lines.extend(lib["interesting_strings"][:80])
     lines += ["", "## Interpretation", "Static findings are evidence to inspect, not proof of runtime behavior."]
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("[OK] Scan complete")
