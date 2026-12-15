@@ -38,26 +38,71 @@ def sha256(path):
 
 def inspect_text(name, data, findings):
     text = data.decode("utf-8", "replace")
-    for category, pattern in PATTERNS.items():
-        count = 0
-        for line_no, line in enumerate(text.splitlines(), 1):
+    current_class = None
+    current_method = None
+    for line_no, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith(".class "):
+            current_class = stripped
+        elif stripped.startswith(".method "):
+            current_method = stripped
+        for category, pattern in PATTERNS.items():
             if re.search(pattern, line, re.I):
-                sample = line.strip()[:240]
+                sample = stripped[:240]
                 sample = re.sub(r'(?i)(password|passwd|secret|token|api[_-]?key)(["\s:=]+)[^",\s}]+', r'\1\2[REDACTED]', sample)
-                findings.append({"category": category, "file": str(name), "line": line_no, "evidence": sample})
-                count += 1
-                if count >= 80:
-                    break
+                hit = {"category": category, "file": str(name), "line": line_no, "evidence": sample}
+                if str(name).endswith(".smali"):
+                    if current_class:
+                        hit["class"] = current_class
+                    if current_method:
+                        hit["method"] = current_method
+                findings.append(hit)
+        if stripped == ".end method":
+            current_method = None
 
 def inspect_elf(path, display_name, tools, native):
     item = {"file": str(display_name), "size": path.stat().st_size}
     readelf = tools.get("aarch64-linux-android-readelf") or tools.get("readelf")
+    objdump = tools.get("aarch64-linux-android-objdump") or tools.get("objdump")
+    nm = tools.get("nm")
     strings = tools.get("strings")
     if readelf:
         rc, output = run([readelf, "-h", "-Ws", str(path)])
         if rc == 0:
-            keep = [line.strip() for line in output.splitlines() if re.search(r"Class:|Data:|Machine:|Type:|GLOBAL|WEAK| UND | FUNC ", line)]
-            item["elf_symbols"] = keep[:180]
+            headers = [line.strip() for line in output.splitlines()
+                       if re.search(r"Class:|Data:|Machine:|Type:", line)]
+            symbols = [line.strip() for line in output.splitlines()
+                       if re.search(r"\b(GLOBAL|WEAK)\b", line)]
+            item["elf_header"] = headers
+            item["symbols"] = symbols[:500]
+            item["undefined_symbols"] = [line for line in symbols if re.search(r"\bUND\b", line)][:250]
+            item["defined_symbols"] = [line for line in symbols if not re.search(r"\bUND\b", line)][:250]
+        rc, relocs = run([readelf, "-r", str(path)])
+        if rc == 0:
+            item["relocations"] = [line.strip() for line in relocs.splitlines()
+                                   if re.search(r"JUMP_SLOT|GLOB_DAT|ABS|RELATIVE", line)][:250]
+    if nm:
+        rc, output = run([nm, "-D", "-C", str(path)])
+        if rc == 0:
+            item["demangled_dynamic_symbols"] = output.splitlines()[:500]
+    if objdump:
+        rc, output = run([objdump, "-d", "-C", str(path)], timeout=150)
+        if rc == 0:
+            funcs = []
+            current = None
+            for line in output.splitlines():
+                match = re.match(r"^\s*[0-9a-fA-F]+\s+<(.+)>:\s*$", line)
+                if match:
+                    current = {"name": match.group(1), "calls": []}
+                    funcs.append(current)
+                    continue
+                if current and re.search(r"\b(bl|blr|blx|callq?|jal)\b", line):
+                    if len(current["calls"]) < 30:
+                        current["calls"].append(line.strip()[:180])
+            item["disassembly_functions"] = [
+                f for f in funcs if re.search(r"JNI|Java_|Register|Update|Patch|HTTP|Download|Auth|Version|curl|JSON", f["name"], re.I)
+            ][:120]
+            item["disassembly_function_count"] = len(funcs)
     if strings:
         rc, output = run([strings, "-a", "-n", "5", str(path)], timeout=120)
         if rc == 0:
@@ -66,7 +111,7 @@ def inspect_elf(path, display_name, tools, native):
                 if re.search(r"https?://|JNI_OnLoad|RegisterNatives|curl_|okhttp|PatchIndex|UpdateManager|auth|token|password", line, re.I):
                     line = re.sub(r'(?i)(password|passwd|secret|token|api[_-]?key)([=: ]+)[^\s]+', r'\1\2[REDACTED]', line.strip())
                     hits.append(line[:220])
-                    if len(hits) >= 120:
+                    if len(hits) >= 160:
                         break
             item["interesting_strings"] = hits
     native.append(item)
